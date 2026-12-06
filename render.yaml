@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: nrb-rdp-experiment
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: VNC_PASSWORD
+        sync: false
