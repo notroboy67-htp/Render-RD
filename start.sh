@@ -1,89 +1,123 @@
+
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-log() { echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] $*"; }
-fail() { log "ERROR: $*"; exit 1; }
+# =====================================
+# NRB RDP - Render Startup Configuration
+# =====================================
 
-: "${VNC_PASSWORD:?Set VNC_PASSWORD in Render Environment (minimum 8 characters).}"
-if [ "${#VNC_PASSWORD}" -lt 8 ]; then
-  fail "VNC_PASSWORD must contain at least 8 characters."
-fi
+# CHANGE THIS PASSWORD before uploading to GitHub.
+RDP_USERNAME="nrb"
+RDP_PASSWORD="NRB@Desktop2026"
+VNC_PASSWORD="NRB@Desktop2026"
 
 PORT="${PORT:-10000}"
-RDP_USERNAME="${RDP_USERNAME:-nrb}"
-RDP_PASSWORD="${RDP_PASSWORD:-$VNC_PASSWORD}"
-TS_HOSTNAME="${TS_HOSTNAME:-nrb-rdp}"
-TS_AUTHKEY="${TS_AUTHKEY:-}"
 
-if [ "${#RDP_PASSWORD}" -lt 8 ]; then
-  fail "RDP_PASSWORD must contain at least 8 characters."
-fi
+log() {
+    echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] $*"
+}
 
-# Configure the desktop account used by XRDP.
+# Create user if missing
 if ! id "$RDP_USERNAME" >/dev/null 2>&1; then
-  useradd -m -s /bin/bash "$RDP_USERNAME"
-  echo "$RDP_USERNAME ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/$RDP_USERNAME"
-  chmod 0440 "/etc/sudoers.d/$RDP_USERNAME"
+    useradd -m -s /bin/bash "$RDP_USERNAME"
 fi
+
 echo "$RDP_USERNAME:$RDP_PASSWORD" | chpasswd
-printf '%s\n' 'startxfce4' > "/home/$RDP_USERNAME/.xsession"
-chown "$RDP_USERNAME:$RDP_USERNAME" "/home/$RDP_USERNAME/.xsession"
 
-# Start a shared XFCE desktop for browser-based VNC access.
-log "Starting D-Bus and virtual X display..."
-mkdir -p /run/dbus
-dbus-daemon --system --fork || true
-Xvfb :0 -screen 0 1280x800x24 -ac +extension RANDR &
-sleep 2
-su - "$RDP_USERNAME" -c 'export DISPLAY=:0; dbus-run-session -- startxfce4' &
-sleep 4
+# Runtime directories
+mkdir -p /run/dbus /var/run/xrdp /var/log/xrdp
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp /tmp/.X11-unix
 
-# VNC password is stored in a file readable only by root.
+# Start D-Bus
+if [ -f /usr/share/dbus-1/system.conf ]; then
+    dbus-daemon --system --fork || true
+fi
+
+# Start virtual display
+export DISPLAY=:0
+
+if ! pgrep -f 'Xvfb :0' >/dev/null 2>&1; then
+    Xvfb :0 -screen 0 1280x800x24 -ac >/tmp/xvfb.log 2>&1 &
+    sleep 3
+fi
+
+# Start XFCE
+if ! pgrep -u "$RDP_USERNAME" -f xfce4-session >/dev/null 2>&1; then
+    su - "$RDP_USERNAME" -c \
+      "DISPLAY=:0 dbus-launch --exit-with-session startxfce4" \
+      >/tmp/xfce.log 2>&1 &
+fi
+
+# Start VNC
 x11vnc -storepasswd "$VNC_PASSWORD" /root/.vnc-pass
 chmod 600 /root/.vnc-pass
-log "Starting VNC server..."
-x11vnc -display :0 -forever -shared -rfbauth /root/.vnc-pass \
-  -rfbport 5900 -listen 127.0.0.1 -noxdamage -repeat &
 
-# Start native XRDP for clients that support RDP.
-log "Starting XRDP..."
-service xrdp-sesman start
-service xrdp start
-
-# Tailscale runs in userspace mode: no /dev/net/tun device is required.
-# Use an ephemeral auth key because Render containers can be recreated.
-if [ -n "$TS_AUTHKEY" ]; then
-  log "Starting Tailscale userspace networking..."
-  tailscaled \
-    --tun=userspace-networking \
-    --state=mem: \
-    --socket=/var/run/tailscale/tailscaled.sock \
-    --socks5-server=127.0.0.1:1055 \
-    >/tmp/tailscaled.log 2>&1 &
-  for i in $(seq 1 30); do
-    if tailscale --socket=/var/run/tailscale/tailscaled.sock status >/dev/null 2>&1; then
-      break
-    fi
-    sleep 1
-  done
-
-  tailscale --socket=/var/run/tailscale/tailscaled.sock up \
-    --auth-key="$TS_AUTHKEY" \
-    --hostname="$TS_HOSTNAME" \
-    --accept-dns=false \
-    --reset
-
-  # Expose XRDP only to devices authorized on this tailnet.
-  tailscale --socket=/var/run/tailscale/tailscaled.sock \
-    serve --tcp=3389 tcp://127.0.0.1:3389
-
-  log "Tailscale IPv4 address:"
-  tailscale --socket=/var/run/tailscale/tailscaled.sock ip -4 || true
-  tailscale --socket=/var/run/tailscale/tailscaled.sock status || true
-else
-  log "WARNING: TS_AUTHKEY is not set. Browser VNC will work, but private Tailscale RDP will not start."
+if ! pgrep -x x11vnc >/dev/null 2>&1; then
+    x11vnc -display :0 \
+      -rfbauth /root/.vnc-pass \
+      -rfbport 5900 \
+      -listen 127.0.0.1 \
+      -forever -shared -noxdamage \
+      >/tmp/x11vnc.log 2>&1 &
 fi
 
-# Render forwards its public HTTP(S) traffic to PORT. noVNC is served here.
-log "Starting noVNC/websockify on port ${PORT}..."
-exec websockify --web=/usr/share/novnc "0.0.0.0:${PORT}" 127.0.0.1:5900
+# Start XRDP directly (no systemd/service command)
+command -v xrdp >/dev/null || {
+    log "ERROR: xrdp package is missing"
+    exit 1
+}
+
+command -v xrdp-sesman >/dev/null || {
+    log "ERROR: xrdp-sesman is missing"
+    exit 1
+}
+
+log "Starting XRDP session manager..."
+xrdp-sesman --nodaemon >/tmp/xrdp-sesman.log 2>&1 &
+sleep 2
+
+log "Starting XRDP..."
+xrdp --nodaemon >/tmp/xrdp.log 2>&1 &
+sleep 2
+
+# Start Tailscale if an auth key is supplied
+if [ -n "${TS_AUTHKEY:-}" ]; then
+    log "Starting Tailscale userspace networking..."
+
+    mkdir -p /var/lib/tailscale /var/run/tailscale
+
+    tailscaled \
+      --tun=userspace-networking \
+      --state=/var/lib/tailscale/tailscaled.state \
+      --socket=/var/run/tailscale/tailscaled.sock \
+      >/tmp/tailscaled.log 2>&1 &
+
+    for i in $(seq 1 20); do
+        [ -S /var/run/tailscale/tailscaled.sock ] && break
+        sleep 1
+    done
+
+    tailscale --socket=/var/run/tailscale/tailscaled.sock up \
+      --authkey="$TS_AUTHKEY" \
+      --hostname="${TS_HOSTNAME:-nrb-render-rdp}" \
+      --accept-dns=true
+
+    log "Tailscale login command completed."
+else
+    log "TS_AUTHKEY not configured; Tailscale skipped."
+fi
+
+# Start noVNC web access
+if [ ! -d /usr/share/novnc ]; then
+    log "ERROR: /usr/share/novnc not found"
+    exit 1
+fi
+
+log "Starting noVNC on port $PORT"
+
+exec websockify \
+    --web=/usr/share/novnc \
+    "0.0.0.0:$PORT" \
+    127.0.0.1:5900
+    
